@@ -137,7 +137,11 @@ package model {
     backoffPolicy: GooglePubSubBackoffPolicyConfig,
     startupCheckInterval: FiniteDuration,
     retryInterval: FiniteDuration,
-    gcpUserAgent: GcpUserAgent
+    gcpUserAgent: GcpUserAgent,
+    stallThreshold: FiniteDuration,
+    maxOutstandingMessages: Long,
+    maxOutstandingBytes: Long,
+    retryBufferMaxBytes: Long
   ) extends SinkConfig
   final case class Kafka(
     maxBytes: Int,

@@ -16,7 +16,6 @@ package sinks
 import java.util.concurrent.Executors
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable.ListBuffer
 import scala.util._
 import scala.concurrent.duration.{FiniteDuration, MILLISECONDS}
 import scala.concurrent.duration._
@@ -24,7 +23,7 @@ import scala.concurrent.duration._
 import org.threeten.bp.Duration
 
 import com.google.api.core.{ApiFutureCallback, ApiFutures}
-import com.google.api.gax.batching.BatchingSettings
+import com.google.api.gax.batching.{BatchingSettings, FlowControlSettings, FlowController}
 import com.google.api.gax.retrying.RetrySettings
 import com.google.api.gax.core.{CredentialsProvider, NoCredentialsProvider}
 import com.google.api.gax.grpc.GrpcTransportChannel
@@ -36,9 +35,11 @@ import com.google.api.gax.rpc.{
 }
 import com.google.cloud.pubsub.v1.{Publisher, TopicAdminClient, TopicAdminSettings}
 import com.google.pubsub.v1.{ProjectName, ProjectTopicName, PubsubMessage, TopicName}
-import com.google.protobuf.ByteString
+import com.google.protobuf.{ByteString, CodedOutputStream}
 
 import io.grpc.ManagedChannelBuilder
+
+import org.slf4j.LoggerFactory
 
 import cats.syntax.either._
 
@@ -49,16 +50,20 @@ class GooglePubSubSink private (
   publisher: Publisher,
   projectId: String,
   topicName: String,
-  retryInterval: FiniteDuration
+  retryInterval: FiniteDuration,
+  stallThreshold: FiniteDuration,
+  retryBufferMaxBytes: Long
 ) extends Sink {
   private val logExecutor = Executors.newSingleThreadExecutor()
   // 2 = 1 for health check + 1 for retrying failed inserts
   private val scheduledExecutor = Executors.newScheduledThreadPool(2)
 
-  private val failedInsertsBuffer = ListBuffer.empty[Array[Byte]]
+  private val retryBuffer                  = new RetryBuffer(retryBufferMaxBytes)
+  private val stallDetector                = new StallDetector(stallThreshold.toMillis)
+  @volatile private var droppedAtLastCheck = 0L
 
   @volatile private var pubsubHealthy: Boolean = false
-  override def isHealthy: Boolean              = pubsubHealthy
+  override def isHealthy: Boolean              = pubsubHealthy && !stallDetector.isStalled
 
   override def storeRawEvents(events: List[Array[Byte]], key: String): Unit =
     if (events.nonEmpty) {
@@ -66,18 +71,23 @@ class GooglePubSubSink private (
 
       events.foreach { event =>
         publisher.asRight.map { p =>
+          stallDetector.submitted()
           val future = p.publish(eventToPubsubMessage(event))
           ApiFutures.addCallback(
             future,
             new ApiFutureCallback[String]() {
               override def onSuccess(messageId: String): Unit = {
+                stallDetector.succeeded()
                 pubsubHealthy = true
                 log.debug(s"Successfully published event with id $messageId to $topicName")
               }
 
               override def onFailure(throwable: Throwable): Unit = {
+                stallDetector.failed()
                 pubsubHealthy = false
                 throwable match {
+                  case _: FlowController.FlowControlException =>
+                    log.debug(s"Outstanding publish limits for $topicName reached, adding event to the retry buffer")
                   case apiEx: ApiException =>
                     val retryable = if (apiEx.isRetryable()) "retryable" else "non-retryable"
                     log.error(
@@ -85,9 +95,8 @@ class GooglePubSubSink private (
                     )
                   case t => log.error(s"Publishing message to $topicName failed with error: ${t.getMessage}")
                 }
-                failedInsertsBuffer.synchronized {
-                  failedInsertsBuffer.prepend(event)
-                }
+                retryBuffer.add(event)
+                ()
               }
             },
             logExecutor
@@ -112,11 +121,18 @@ class GooglePubSubSink private (
 
   private def retryRunnable: Runnable = new Runnable {
     override def run() {
-      val failedInserts = failedInsertsBuffer.synchronized {
-        val records = failedInsertsBuffer.toList
-        failedInsertsBuffer.clear()
-        records
+      val dropped = retryBuffer.dropped
+      if (dropped > droppedAtLastCheck) {
+        log.error(
+          s"Retry buffer for $topicName is full: dropped ${dropped - droppedAtLastCheck} events since the last check, $dropped in total"
+        )
+        droppedAtLastCheck = dropped
       }
+      if (stallDetector.isStalled)
+        log.warn(
+          s"${stallDetector.outstandingCount} events published to $topicName are waiting for acknowledgement, none acknowledged for ${stallDetector.waitingMillis / 1000}s"
+        )
+      val failedInserts = retryBuffer.drain()
       if (failedInserts.nonEmpty) {
         log.info(s"Retrying to insert ${failedInserts.size} records into $topicName")
         storeRawEvents(failedInserts, "NOT USED")
@@ -159,6 +175,8 @@ class GooglePubSubSink private (
 
 /** GooglePubSubSink companion object with factory method */
 object GooglePubSubSink {
+  private lazy val log = LoggerFactory.getLogger(getClass)
+
   def createAndInitialize(
     maxBytes: Int,
     googlePubSubConfig: GooglePubSub,
@@ -166,7 +184,8 @@ object GooglePubSubSink {
     topicName: String
   ): Either[Throwable, GooglePubSubSink] =
     for {
-      batching <- batchingSettings(bufferConfig).asRight
+      batching <- batchingSettings(bufferConfig, googlePubSubConfig).asRight
+      _     = outstandingBytesWarning(maxBytes, googlePubSubConfig.maxOutstandingBytes).foreach(w => log.warn(w))
       retry = retrySettings(googlePubSubConfig.backoffPolicy)
       customProviders = sys.env.get("PUBSUB_EMULATOR_HOST").map { hostPort =>
         val channel             = ManagedChannelBuilder.forTarget(hostPort).usePlaintext().build()
@@ -187,7 +206,9 @@ object GooglePubSubSink {
         publisher,
         googlePubSubConfig.googleProjectId,
         topicName,
-        googlePubSubConfig.retryInterval
+        googlePubSubConfig.retryInterval,
+        googlePubSubConfig.stallThreshold,
+        googlePubSubConfig.retryBufferMaxBytes
       )
       _ = sink.checkPubsubHealth(customProviders, googlePubSubConfig.startupCheckInterval)
     } yield sink
@@ -218,12 +239,31 @@ object GooglePubSubSink {
   private[sinks] def createUserAgent(gcpUserAgent: GcpUserAgent): String =
     s"${gcpUserAgent.productName}/collector (GPN:Snowplow;)"
 
-  private def batchingSettings(bufferConfig: BufferConfig): BatchingSettings =
+  private[sinks] def outstandingBytesWarning(maxBytes: Int, maxOutstandingBytes: Long): Option[String] = {
+    val largestMessage =
+      CodedOutputStream.computeTagSize(PubsubMessage.DATA_FIELD_NUMBER) +
+        CodedOutputStream.computeUInt32SizeNoTag(maxBytes)              + maxBytes.toLong
+    if (maxOutstandingBytes >= largestMessage) None
+    else
+      Some(
+        s"maxOutstandingBytes ($maxOutstandingBytes) is smaller than a message holding an event of maxBytes ($maxBytes), which is $largestMessage bytes. Events larger than maxOutstandingBytes are never published."
+      )
+  }
+
+  private def batchingSettings(bufferConfig: BufferConfig, googlePubSubConfig: GooglePubSub): BatchingSettings =
     BatchingSettings
       .newBuilder()
       .setElementCountThreshold(bufferConfig.recordLimit)
       .setRequestByteThreshold(bufferConfig.byteLimit)
       .setDelayThreshold(Duration.ofMillis(bufferConfig.timeLimit))
+      .setFlowControlSettings(
+        FlowControlSettings
+          .newBuilder()
+          .setMaxOutstandingElementCount(googlePubSubConfig.maxOutstandingMessages)
+          .setMaxOutstandingRequestBytes(googlePubSubConfig.maxOutstandingBytes)
+          .setLimitExceededBehavior(FlowController.LimitExceededBehavior.ThrowException)
+          .build()
+      )
       .build()
 
   /** Defaults are used for the rpc configuration, see Publisher.java */

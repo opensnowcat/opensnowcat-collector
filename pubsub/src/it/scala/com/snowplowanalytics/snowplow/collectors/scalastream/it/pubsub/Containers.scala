@@ -121,4 +121,16 @@ object Containers {
   def startEmulator(): Unit = pubSubEmulator.start()
 
   def stopEmulator(): Unit = pubSubEmulator.stop()
+
+  def pauseEmulator(): IO[Unit] =
+    IO {
+      pubSubEmulator.getDockerClient.pauseContainerCmd(pubSubEmulator.getContainerId).exec()
+      ()
+    }
+
+  def unpauseEmulator(): IO[Unit] =
+    IO {
+      pubSubEmulator.getDockerClient.unpauseContainerCmd(pubSubEmulator.getContainerId).exec()
+      ()
+    }
 }
