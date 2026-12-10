@@ -211,6 +211,22 @@ collector {
       # In case of failure of these retries, the events are added to a buffer
       # and every retryInterval collector retries to send them.
       retryInterval = 10 seconds
+
+      # Optional. /sink-health returns 503 when a publish has been waiting for an
+      # acknowledgement for longer than this, and 200 again once publishes succeed.
+      # With the default backoffPolicy a publish retries indefinitely during an outage
+      # and never fails, so this is what makes /sink-health report the outage.
+      stallThreshold = 3 minutes
+
+      # Optional. Limits on publishes that are waiting for an acknowledgement, per topic.
+      # When a limit is reached, new events are not handed to Pub/Sub; they go to the
+      # retry buffer instead. Set maxOutstandingBytes larger than maxBytes.
+      maxOutstandingMessages = 100000
+      maxOutstandingBytes = 50000000
+
+      # Optional. Maximum size in bytes of the retry buffer, per topic.
+      # When it is full, further failed events are dropped and the count is logged.
+      retryBufferMaxBytes = 50000000
     }
 
 

@@ -127,7 +127,11 @@ abstract class ConfigSpec extends Specification {
         ),
         startupCheckInterval = 1.second,
         retryInterval = 10.seconds,
-        gcpUserAgent = GcpUserAgent(productName = "Snowplow OSS")
+        gcpUserAgent = GcpUserAgent(productName = "Snowplow OSS"),
+        stallThreshold = 3.minutes,
+        maxOutstandingMessages = 100000,
+        maxOutstandingBytes = 50000000,
+        retryBufferMaxBytes = 50000000
       )
     case "sqs" =>
       Sqs(

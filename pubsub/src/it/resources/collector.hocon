@@ -9,6 +9,7 @@ collector {
     sink {
       googleProjectId = ${GOOGLE_PROJECT_ID}
       maxBytes = ${MAX_BYTES}
+      stallThreshold = ${?STALL_THRESHOLD}
     }
   }
 }
