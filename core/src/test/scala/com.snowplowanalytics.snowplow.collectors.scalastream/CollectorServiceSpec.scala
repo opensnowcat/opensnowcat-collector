@@ -602,6 +602,123 @@ class CollectorServiceSpec extends Specification {
           permissiveService.buildRedirectHttpResponse(event, Map("u" -> s"http://unknown.acme.com/12"), redirConf)
         res shouldEqual HttpResponse(302).withHeaders(`RawHeader`("Location", s"http://unknown.acme.com/12"))
       }
+      "give back a 400 for a percent-encoded CR LF in the u query param of a /r/ request" in {
+        val r = service.cookie(
+          Some(s"u=https%3A%2F%2F$domain%2F%0D%0ASet-Cookie%3A%20x%3D1"),
+          None,
+          "/r/tp2",
+          None,
+          None,
+          None,
+          "h",
+          RemoteAddress.Unknown,
+          HttpRequest(),
+          false,
+          false
+        )
+        r.status shouldEqual StatusCodes.BadRequest
+        r.headers.filter(_.is("location")) must beEmpty
+      }
+      "give back a 400 if the redirect target is not an allowed domain after a backslash" in {
+        val res = service.buildRedirectHttpResponse(event, Map("u" -> s"https://evil.acme.com\\@$domain/"), redirConf)
+        res shouldEqual HttpResponse(400)
+      }
+      "give back a 302 for an allowed domain with userinfo and a port" in {
+        val res = service.buildRedirectHttpResponse(event, Map("u" -> s"https://user@$domain:8080/p"), redirConf)
+        res shouldEqual HttpResponse(302).withHeaders(`RawHeader`("Location", s"https://user@$domain:8080/p"))
+      }
+      "check the allowed domains after the macro is replaced" in {
+        val e = new CollectorPayload("iglu-schema", "ip", System.currentTimeMillis, "UTF-8", "collector")
+        e.networkUserId = domain
+        val res = service.buildRedirectHttpResponse(
+          e,
+          Map("u" -> "https://[TOKEN]/p"),
+          redirConf.copy(enabled = true, Some("[TOKEN]"))
+        )
+        res shouldEqual HttpResponse(302).withHeaders(`RawHeader`("Location", s"https://$domain/p"))
+      }
+      "with no restrictions on domains" in {
+        val permissiveService = new CollectorService(
+          TestUtils.testConf.copy(redirectDomains = Set.empty),
+          CollectorSinks(new TestSink, new TestSink),
+          "app",
+          "version"
+        )
+        def redirect(target: String) =
+          permissiveService.buildRedirectHttpResponse(event, Map("u" -> target), redirConf)
+        def found(target: String) = HttpResponse(302).withHeaders(`RawHeader`("Location", target))
+
+        "give back a 400 if the redirect target contains a CR or LF" in {
+          redirect("https://example.com/\r\nSet-Cookie: x=1") shouldEqual HttpResponse(400)
+          redirect("https://example.com/\nx") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the redirect target contains another control character" in {
+          redirect("https://example.com/\u0000") shouldEqual HttpResponse(400)
+          redirect("https://example.com/\tx") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the redirect target is a javascript: URI" in {
+          redirect("javascript:alert(1)") shouldEqual HttpResponse(400)
+          redirect("JavaScript://example.com/%0Aalert(1)") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the redirect target is a data: URI" in {
+          redirect("data:text/html,<script>alert(1)</script>") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the redirect target is protocol-relative" in {
+          redirect("//evil.example.com") shouldEqual HttpResponse(400)
+          redirect("/\\evil.example.com") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the redirect target is not an absolute http(s) url" in {
+          redirect("12") shouldEqual HttpResponse(400)
+          redirect("/path") shouldEqual HttpResponse(400)
+          redirect("ftp://example.com/") shouldEqual HttpResponse(400)
+          redirect("") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the redirect target has no host" in {
+          redirect("https://") shouldEqual HttpResponse(400)
+          redirect("https:///path") shouldEqual HttpResponse(400)
+          redirect("https://:8080/p") shouldEqual HttpResponse(400)
+          redirect("https://user@:8080/p") shouldEqual HttpResponse(400)
+          redirect("https://?q=1") shouldEqual HttpResponse(400)
+          redirect("https://\\evil.example.com") shouldEqual HttpResponse(400)
+        }
+        "give back a 400 if the ipv6 host is malformed" in {
+          redirect("https://[::1") shouldEqual HttpResponse(400)
+          redirect("https://[::1]junk/p") shouldEqual HttpResponse(400)
+          redirect("https://[::1]::8080/p") shouldEqual HttpResponse(400)
+          redirect("https://[]/p") shouldEqual HttpResponse(400)
+        }
+        "give back a 302 for well-formed http(s) urls" in {
+          val targets = List(
+            "http://example.com",
+            "HTTPS://Example.com/p?q=1#f",
+            "https://example.com:8080/p",
+            "https://user@example.com/p",
+            "https://[::1]:8080/p",
+            "https:/example.com/p",
+            "https://example.com/a%3Db"
+          )
+          targets.map(redirect) shouldEqual targets.map(found)
+        }
+        "give back a 302 when the macro is replaced in a valid url" in {
+          event.networkUserId = "1234"
+          val res = permissiveService.buildRedirectHttpResponse(
+            event,
+            Map("u" -> s"https://example.com/?uid=$${SP_NUID}"),
+            redirConf.copy(enabled = true)
+          )
+          res shouldEqual found("https://example.com/?uid=1234")
+        }
+        "give back a 400 if the url is invalid after the macro is replaced" in {
+          val e = new CollectorPayload("iglu-schema", "ip", System.currentTimeMillis, "UTF-8", "collector")
+          e.networkUserId = ""
+          val res = permissiveService.buildRedirectHttpResponse(
+            e,
+            Map("u" -> "https://[TOKEN]/p"),
+            redirConf.copy(enabled = true, Some("[TOKEN]"))
+          )
+          res shouldEqual HttpResponse(400)
+        }
+      }
     }
 
     "cookieHeader" in {
