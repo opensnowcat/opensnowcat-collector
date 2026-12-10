@@ -195,6 +195,11 @@ class CollectorRouteSpec extends Specification with Specs2RouteTest {
         responseAs[String] shouldEqual "OK"
       }
     }
+    "not serve metrics on the collector port" in {
+      Get("/metrics") ~> route.collectorRoute ~> check {
+        status shouldEqual StatusCodes.NotFound
+      }
+    }
     "respond to the cross domain route with the cross domain policy" in {
       Get("/crossdomain.xml") ~> route.collectorRoute ~> check {
         responseAs[String] shouldEqual "flash cross domain"

@@ -258,6 +258,19 @@ collector {
       }
    }
 
+   # Serve metrics in the Prometheus text format on a separate port, at /metrics.
+   # Works with any Prometheus-compatible scraper, such as Prometheus or the Datadog OpenMetrics check.
+   monitoring.metrics.prometheus {
+      enabled = false
+      # The endpoint has its own listener so that metrics are not exposed on the collector port
+      interface = "0.0.0.0"
+      port = 9090
+      # Optional, override the default metric prefix
+      # prefix = "snowplow_collector"
+      # Optional, override the buckets of the response duration histogram
+      # durationBucketsInSeconds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+   }
+
   # Configures how long the colletor should pause after receiving a sigterm before starting the graceful shutdown.
   # During this period the collector continues to accept new connections and respond to requests.
   preTerminationPeriod = 10 seconds

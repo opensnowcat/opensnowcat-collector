@@ -107,6 +107,7 @@ object Dependencies {
     val pekkoStream      = "org.apache.pekko"      %% "pekko-stream"                      % V.pekko
     val pekkoSlf4j       = "org.apache.pekko"      %% "pekko-slf4j"                       % V.pekko
     val pekkoHttpMetrics = "fr.davit"              %% "pekko-http-metrics-datadog"        % V.pekkoHttpMetrics
+    val pekkoHttpMetricsPrometheus = "fr.davit"    %% "pekko-http-metrics-prometheus"     % V.pekkoHttpMetrics
 
 
     // Scala (test only)
