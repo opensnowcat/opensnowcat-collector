@@ -133,7 +133,7 @@ collector {
   enableDefaultRedirect = false
 
   # Domains which are valid for collector redirects. If empty (the default) then redirects are
-  # allowed to any domain.
+  # allowed to any domain. In both cases the redirect target must be an http or https URL with a host.
   redirectDomains = [
     # "acme1.com"
   ]

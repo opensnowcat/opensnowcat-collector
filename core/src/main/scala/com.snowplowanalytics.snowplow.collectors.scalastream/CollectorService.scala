@@ -14,7 +14,6 @@
  */
 package com.snowplowanalytics.snowplow.collectors.scalastream
 
-import java.net.{MalformedURLException, URL}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
@@ -69,6 +68,23 @@ trait Service {
 object CollectorService {
   // Contains an invisible pixel to return for `/i` requests.
   val pixel = java.util.Base64.getDecoder.decode("R0lGODlhAQABAPAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")
+
+  private val httpScheme    = "(?i)https?:/{1,2}".r
+  private val ipv6Authority = "\\[[^\\]]+\\](:[^:]*)?".r
+
+  private def redirectHost(target: String): Option[String] =
+    if (target.exists(_.isControl)) None
+    else
+      httpScheme.findPrefixMatchOf(target).flatMap { m =>
+        val authority     = target.substring(m.end).takeWhile(c => c != '/' && c != '\\' && c != '?' && c != '#')
+        val afterUserinfo = authority.substring(authority.lastIndexOf('@') + 1)
+        val host =
+          if (!afterUserinfo.startsWith("[")) afterUserinfo.takeWhile(_ != ':')
+          else if (ipv6Authority.pattern.matcher(afterUserinfo).matches)
+            afterUserinfo.substring(0, afterUserinfo.indexOf(']') + 1)
+          else ""
+        Some(host).filter(_.nonEmpty)
+      }
 }
 
 class CollectorService(
@@ -376,25 +392,22 @@ class CollectorService(
     redirectMacroConfig: RedirectMacroConfig
   ): HttpResponse =
     queryParams.get("u") match {
-      case Some(target) if redirectTargetAllowed(target) =>
+      case Some(target) =>
         val canReplace = redirectMacroConfig.enabled && event.isSetNetworkUserId
         val token      = redirectMacroConfig.placeholder.getOrElse(s"$${SP_NUID}")
         val replacedTarget =
           if (canReplace) target.replaceAllLiterally(token, event.networkUserId)
           else target
-        HttpResponse(StatusCodes.Found).withHeaders(`RawHeader`("Location", replacedTarget))
+        if (redirectTargetAllowed(replacedTarget))
+          HttpResponse(StatusCodes.Found).withHeaders(`RawHeader`("Location", replacedTarget))
+        else
+          HttpResponse(StatusCodes.BadRequest)
       case _ => HttpResponse(StatusCodes.BadRequest)
     }
 
   private def redirectTargetAllowed(target: String): Boolean =
-    if (config.redirectDomains.isEmpty) true
-    else {
-      try {
-        val url = Option(new URL(target).getHost)
-        config.redirectDomains.exists(url.contains)
-      } catch {
-        case _: MalformedURLException => false
-      }
+    CollectorService.redirectHost(target).exists { host =>
+      config.redirectDomains.isEmpty || config.redirectDomains.contains(host)
     }
 
   /** Builds a cookie header with the network user id as value.
