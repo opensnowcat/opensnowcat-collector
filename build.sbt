@@ -30,6 +30,7 @@ lazy val commonDependencies = Seq(
   Dependencies.Libraries.pekkoHttp,
   Dependencies.Libraries.pekkoSlf4j,
   Dependencies.Libraries.pekkoHttpMetrics,
+  Dependencies.Libraries.pekkoHttpMetricsPrometheus,
   Dependencies.Libraries.jnrUnixsocket,
   Dependencies.Libraries.badRows,
   Dependencies.Libraries.collectorPayload,

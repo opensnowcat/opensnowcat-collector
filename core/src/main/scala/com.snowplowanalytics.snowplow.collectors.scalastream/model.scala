@@ -189,7 +189,14 @@ package model {
     prefix: String = "snowplow.collector",
     tags: Map[String, String] = Map("app" -> "collector")
   )
-  final case class MetricsConfig(statsd: StatsdConfig)
+  final case class PrometheusConfig(
+    enabled: Boolean = false,
+    interface: String = "0.0.0.0",
+    port: Int = 9090,
+    prefix: String = "snowplow_collector",
+    durationBucketsInSeconds: Option[List[Double]] = None
+  )
+  final case class MetricsConfig(statsd: StatsdConfig, prometheus: PrometheusConfig = PrometheusConfig())
   final case class MonitoringConfig(metrics: MetricsConfig)
 
   final case class TelemetryConfig(

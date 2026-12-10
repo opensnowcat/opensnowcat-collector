@@ -24,10 +24,15 @@ import org.apache.pekko.http.scaladsl.server.Route
 import org.apache.pekko.http.scaladsl.server.Directives._
 import com.typesafe.config.{Config, ConfigFactory}
 import pureconfig.ConfigSource
-import com.timgroup.statsd.NonBlockingStatsDClientBuilder
-import fr.davit.pekko.http.metrics.core.HttpMetricsRegistry
+import com.timgroup.statsd.{NonBlockingStatsDClientBuilder, StatsDClient}
+import fr.davit.pekko.http.metrics.core.HttpMetricsHandler
 import fr.davit.pekko.http.metrics.core.HttpMetrics._
 import fr.davit.pekko.http.metrics.datadog.{DatadogRegistry, DatadogSettings}
+import com.snowplowanalytics.snowplow.collectors.scalastream.metrics.{
+  CombinedMetricsHandler,
+  ConnectionCounter,
+  PrometheusMetrics
+}
 import com.snowplowanalytics.snowplow.collectors.scalastream.sinks.Sink
 import com.snowplowanalytics.snowplow.collectors.scalastream.model._
 import com.snowplowanalytics.snowplow.collectors.scalastream.telemetry.TelemetryPekkoService
@@ -135,34 +140,74 @@ trait Collector {
       ex.getMessage
     )
 
-    lazy val metricRegistry: Option[HttpMetricsRegistry] = collectorConf.monitoring.metrics.statsd match {
-      case StatsdConfig(true, hostname, port, period, prefix, tags) =>
+    val connectionPorts =
+      if (collectorConf.ssl.enable) Set(collectorConf.port, collectorConf.ssl.port) else Set(collectorConf.port)
+
+    lazy val statsdClient: Option[StatsDClient] = collectorConf.monitoring.metrics.statsd match {
+      case StatsdConfig(true, hostname, port, period, _, tags) =>
         val constantTags = tags.map { case (k: String, v: String) => s"${k}:${v}" }
 
         Some(
-          DatadogRegistry(
-            client = new NonBlockingStatsDClientBuilder()
-              .hostname(hostname)
-              .port(port)
-              .enableAggregation(true)
-              .aggregationFlushInterval(period.toMillis.toInt)
-              .enableTelemetry(false)
-              .constantTags(constantTags.toArray: _*)
-              .build(),
-            DatadogSettings
-              .default
-              .withNamespace(prefix)
-              .withIncludeMethodDimension(true)
-              .withIncludeStatusDimension(true)
-          )
+          new NonBlockingStatsDClientBuilder()
+            .hostname(hostname)
+            .port(port)
+            .enableAggregation(true)
+            .aggregationFlushInterval(period.toMillis.toInt)
+            .enableTelemetry(false)
+            .constantTags(constantTags.toArray: _*)
+            .build()
         )
       case _ => None
     }
 
-    def secureEndpoint(metricRegistry: Option[HttpMetricsRegistry]): Future[Unit] =
+    lazy val statsdRegistry: Option[HttpMetricsHandler] = statsdClient.map { client =>
+      DatadogRegistry(
+        client = client,
+        DatadogSettings
+          .default
+          .withNamespace(collectorConf.monitoring.metrics.statsd.prefix)
+          .withIncludeMethodDimension(true)
+          .withIncludeStatusDimension(true)
+      )
+    }
+
+    lazy val prometheusMetrics: Option[PrometheusMetrics] = PrometheusMetrics(
+      collectorConf.monitoring.metrics.prometheus,
+      connectionPorts,
+      akkaConf.getInt("pekko.http.server.max-connections"),
+      List("good" -> (() => sinks.good.isHealthy), "bad" -> (() => sinks.bad.isHealthy))
+    )
+
+    lazy val metricRegistry: Option[HttpMetricsHandler] =
+      CombinedMetricsHandler.of(statsdRegistry.toList ++ prometheusMetrics.map(_.httpRegistry).toList)
+
+    statsdClient.foreach { client =>
+      val statsd = collectorConf.monitoring.metrics.statsd
+      system.scheduler.scheduleWithFixedDelay(Duration.Zero, statsd.period) { () =>
+        ConnectionCounter
+          .countEstablished(connectionPorts)
+          .foreach(count => client.gauge(s"${statsd.prefix}.connections_active", count.toLong))
+      }
+    }
+
+    prometheusMetrics.foreach { prometheus =>
+      val conf = collectorConf.monitoring.metrics.prometheus
+      Http()
+        .newServerAt(conf.interface, conf.port)
+        .bind(prometheus.route)
+        .map { binding =>
+          binding.addToCoordinatedShutdown(collectorConf.terminationDeadline)
+          log.info(s"Prometheus metrics endpoint bound to ${binding.localAddress}")
+        }
+        .recover { case ex =>
+          log.error(s"Prometheus metrics endpoint could not be bound to ${conf.interface}:${conf.port}", ex)
+        }
+    }
+
+    def secureEndpoint(metricRegistry: Option[HttpMetricsHandler]): Future[Unit] =
       endpoint(xForwardedProto(collectorRoute.collectorRoute), collectorConf.ssl.port, true, metricRegistry)
 
-    def unsecureEndpoint(routes: Route, metricRegistry: Option[HttpMetricsRegistry]): Future[Unit] =
+    def unsecureEndpoint(routes: Route, metricRegistry: Option[HttpMetricsHandler]): Future[Unit] =
       endpoint(xForwardedProto(routes), collectorConf.port, false, metricRegistry).flatMap { _ =>
         Warmup.run(collectorConf.interface, collectorConf.port, collectorConf.experimental.warmup)
       }
@@ -171,7 +216,7 @@ trait Collector {
       routes: Route,
       port: Int,
       secure: Boolean,
-      metricRegistry: Option[HttpMetricsRegistry]
+      metricRegistry: Option[HttpMetricsHandler]
     ): Future[Unit] =
       metricRegistry match {
         case Some(r) =>
